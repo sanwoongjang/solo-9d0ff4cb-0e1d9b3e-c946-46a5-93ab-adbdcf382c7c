@@ -36,9 +36,13 @@ class Settings:
     control_port: int
     # 后端 UPS 子进程只监听回环地址，端口由 supervisor 分配空闲端口
     worker_host: str
-    # 未分派（排队中）连接的上限
+    # 尚未发送查询首字节的"空连"上限（只保留前端连接，不占查询等待位）
+    max_empty_connections: int
+    # 空连等待首字节的最长时间，超时直接关闭
+    first_byte_timeout: float
+    # 已收到首字节、正在等待分派的查询排队上限
     max_waiting: int
-    # 排队连接等待"就绪代际"的最长时间，超时返回 503
+    # 查询排队等待"就绪代际"的最长时间（从收到首字节起算），超时返回 503
     wait_timeout: float
     # 启动子进程后等待 /healthz 就绪的最长时间
     start_timeout: float
@@ -59,6 +63,8 @@ class Settings:
             control_host=os.environ.get("UPS_CONTROL_HOST", "0.0.0.0"),
             control_port=_int("UPS_CONTROL_PORT", 8000),
             worker_host=os.environ.get("UPS_WORKER_HOST", "127.0.0.1"),
+            max_empty_connections=_int("UPS_MAX_EMPTY_CONNECTIONS", 64),
+            first_byte_timeout=_float("UPS_FIRST_BYTE_TIMEOUT", 10.0),
             max_waiting=_int("UPS_MAX_WAITING", 64),
             wait_timeout=_float("UPS_WAIT_TIMEOUT", 10.0),
             start_timeout=_float("UPS_START_TIMEOUT", 15.0),

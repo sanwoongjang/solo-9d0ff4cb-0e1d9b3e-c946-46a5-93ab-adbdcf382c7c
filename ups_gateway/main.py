@@ -65,13 +65,16 @@ async def run() -> int:
         front_host=settings.front_host,
         front_port=settings.front_port,
         control_port=settings.control_port,
+        max_empty_connections=settings.max_empty_connections,
+        first_byte_timeout_s=settings.first_byte_timeout,
         max_waiting=settings.max_waiting,
         wait_timeout_s=settings.wait_timeout,
         autostart=settings.autostart,
     )
     print(
         f"[gateway] UPS 前端 TCP 端口已固定监听 {settings.front_host}:{settings.front_port} "
-        f"(队列上限 {settings.max_waiting}，等待超时 {settings.wait_timeout:g}s)",
+        f"(空连上限 {settings.max_empty_connections}，首字节超时 {settings.first_byte_timeout:g}s；"
+        f"查询排队上限 {settings.max_waiting}，排队超时 {settings.wait_timeout:g}s)",
         flush=True,
     )
 

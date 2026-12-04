@@ -17,6 +17,12 @@
   5. 排队等待超时返回 503 no_ready_worker
   6. 模拟启动失败返回 500 且 active 不变（或为 None）；失败后可恢复
   7. /control/events 记录了全部关键事件
+  8. 空连（未发首字节）不占查询等待位；空连满时提前关闭最早的空连；
+     新来的正常轮询仍能接入
+  9. 空连超过首字节超时被关闭（不发任何 HTTP 响应）
+ 10. 发查询前发生换代：首字节到达后绑定的是当时的现役进程
+ 11. 发首字节后立即断开的查询不会长期占用查询等待位
+ 12. 排队期间分段发送的字节被完整缓冲，分派后按原顺序送达后端
 """
 from __future__ import annotations
 
@@ -202,6 +208,8 @@ def run_scenarios(control_base: str, front_host: str, front_port: int, spawned: 
 
     max_waiting = int(status["queue"]["max_waiting"])
     wait_timeout = float(status["queue"]["wait_timeout_s"])
+    max_empty = int(status["empty"]["max_empty_connections"])
+    first_byte_timeout = float(status["empty"]["first_byte_timeout_s"])
     active = status.get("active")
     must("启动后已有就绪 active 代际（autostart）", bool(active) and active.get("ready"),
          f"active={active}")
@@ -211,7 +219,8 @@ def run_scenarios(control_base: str, front_host: str, front_port: int, spawned: 
     gid0 = active["generation"]
     index0 = active["index"]
     print(f"  初始代际: {gid0} pid={pid0} 前端={front_host}:{front_port} "
-          f"max_waiting={max_waiting} wait_timeout={wait_timeout}s", flush=True)
+          f"max_waiting={max_waiting} wait_timeout={wait_timeout}s "
+          f"max_empty={max_empty} first_byte_timeout={first_byte_timeout}s", flush=True)
 
     # ---- 场景 1：固定端口查询返回样例状态 + PID ----
     section("场景 1：固定 TCP 端口查询 UPS 样例状态")
@@ -338,7 +347,7 @@ def run_scenarios(control_base: str, front_host: str, front_port: int, spawned: 
             if waiting >= max_waiting:
                 break
             time.sleep(0.2)
-        must(f"{max_waiting} 条连接全部进入未分派等待队列（waiting={waiting}）",
+        must(f"{max_waiting} 条已发首字节的查询全部进入查询等待队列（waiting={waiting}）",
              waiting >= max_waiting, f"waiting={waiting}")
 
         overflow = RawConn(front_host, front_port, timeout=8)
@@ -394,7 +403,7 @@ def run_scenarios(control_base: str, front_host: str, front_port: int, spawned: 
         must("等待超时返回 503 no_ready_worker",
              code_t == 503 and b"no_ready_worker" in body_t and closed_t,
              f"code={code_t} elapsed={elapsed:.2f}s body={body_t[:120]!r}")
-        # spawn 模式 wait_timeout=2；target 模式取实例配置。给宽限区间。
+        # spawn 模式 wait_timeout=3；target 模式取实例配置。给宽限区间。
         must("等待时长有界（约等于配置 wait_timeout=%ss，而非永久挂起）" % wait_timeout,
              wait_timeout - 1.5 <= elapsed <= wait_timeout + 6,
              f"实测 {elapsed:.2f}s")
@@ -449,14 +458,228 @@ def run_scenarios(control_base: str, front_host: str, front_port: int, spawned: 
     must("失败演练期间已有服务仍可查询且 PID 不变", code == 200 and p4b.get("pid") == pid4,
          f"code={code} pid={p4b.get('pid')}")
 
+    # ---- 场景 8：空连不占查询等待位；空连满时提前关闭最早空连；正常轮询不受影响 ----
+    section("场景 8：空连（未发首字节）单独计数、池满提前关闭，正常查询仍可接入")
+    # 先 stop：让查询真正停在排队窗口里，验证"空连满 + 查询队列有空位时新轮询仍能接入"。
+    st, _ = ctrl_request(control_base, "POST", "/control/stop")
+    must("场景 8 前 stop 成功（进入无就绪进程窗口）", st == 200, f"status={st}")
+    idle: list[RawConn] = []
+    try:
+        for i in range(max_empty):
+            c = RawConn(front_host, front_port, timeout=max(first_byte_timeout, wait_timeout) + 15)
+            idle.append(c)          # 只建 TCP 连接，不发任何字节
+        deadline = time.monotonic() + 5
+        empty_seen = -1
+        waiting_seen = -1
+        while time.monotonic() < deadline:
+            _, stt = ctrl_request(control_base, "GET", "/control/status", timeout=5)
+            empty_seen = int(stt.get("empty_connections", -1))
+            waiting_seen = int(stt.get("waiting_connections", -1))
+            if empty_seen >= max_empty:
+                break
+            time.sleep(0.1)
+        must(f"{max_empty} 条空连全部计入 empty_connections（=实际 {empty_seen}）",
+             empty_seen >= max_empty, f"empty={empty_seen}")
+        must("空连不占查询等待位（waiting_connections=0）", waiting_seen == 0,
+             f"waiting={waiting_seen}")
+
+        # 再接入一条并立即发请求：接入时触发空连池满淘汰最早的空连；
+        # 这条正常轮询本身应占到一个查询等待位并排队（此处尚无就绪进程）。
+        pending8 = RawConn(front_host, front_port, timeout=wait_timeout + 15)
+        try:
+            pending8.send_get("/ups/status")
+            deadline = time.monotonic() + 5
+            queued8 = -1
+            empty8 = -1
+            while time.monotonic() < deadline:
+                _, stt = ctrl_request(control_base, "GET", "/control/status", timeout=5)
+                queued8 = int(stt.get("waiting_connections", -1))
+                empty8 = int(stt.get("empty_connections", -1))
+                if queued8 >= 1:
+                    break
+                time.sleep(0.1)
+            must("空连池满时新来的正常轮询仍能接入并占到查询等待位",
+                 queued8 >= 1, f"waiting={queued8} empty={empty8}")
+            must("淘汰只针对空连：存留空连数仍不超过上限", empty8 <= max_empty,
+                 f"empty={empty8} max_empty={max_empty}")
+
+            # 拉起新进程，排队的这条查询应得到应答（PID 为新代际）。
+            st, started8 = ctrl_request(control_base, "POST", "/control/start",
+                                        {"reason": "e2e-empty-pool-drain"})
+            must("排空用的 start 成功", st == 200 and started8.get("ok") is True,
+                 f"status={st}")
+            pid8 = (started8.get("active") or {}).get("pid")
+            raw8, closed8, el8 = pending8.read_eof(max_wait=wait_timeout + 8)
+            code8, _, body8 = parse_http(raw8)
+            try:
+                p8 = json.loads(body8.decode())
+            except Exception:  # noqa: BLE001
+                p8 = {}
+            must("空连池满期间接入的轮询在新进程就绪后得到 200 且 PID 一致（%s）" % pid8,
+                 code8 == 200 and p8.get("pid") == pid8 and closed8,
+                 f"code={code8} pid={p8.get('pid')} elapsed={el8:.2f}s")
+            pid4 = pid8  # 场景 10 以当前现役为基准
+        finally:
+            pending8.close()
+
+        # 最早的一条空连应已被提前关闭（读到 EOF 且没有收到任何 HTTP 字节）
+        first_idle = idle[0]
+        first_idle.sock.settimeout(3.0)
+        try:
+            closed_bytes = first_idle.sock.recv(4096)
+        except socket.timeout:
+            closed_bytes = b"_timeout_"
+        except OSError:
+            closed_bytes = b""
+        must("池满时最早的空连被提前关闭（EOF，无 HTTP 响应字节）",
+             closed_bytes == b"",
+             f"recv={closed_bytes[:80]!r}")
+
+        _, status = ctrl_request(control_base, "GET", "/control/status")
+        must("空连淘汰计数 empty_evicted>=1，且存留空连数不超过上限",
+             status["counters"].get("empty_evicted", 0) >= 1
+             and int(status.get("empty_connections", 99)) <= max_empty,
+             f"counters={status['counters']} empty={status.get('empty_connections')}")
+    finally:
+        for c in idle:
+            c.close()
+
+    # ---- 场景 9：首字节超时 → 无响应直接关闭 ----
+    section("场景 9：空连超过首字节超时被直接关闭（不发 HTTP 响应）")
+    silent = RawConn(front_host, front_port, timeout=first_byte_timeout + 10)
+    try:
+        t0 = time.monotonic()
+        raw9, closed9, _ = silent.read_eof(max_wait=first_byte_timeout + 8)
+        elapsed9 = time.monotonic() - t0
+        must("首字节超时后连接被关闭且未收到任何 HTTP 字节",
+             closed9 and raw9 == b"",
+             f"closed={closed9} bytes={len(raw9)} elapsed={elapsed9:.2f}s")
+        must("关闭时机约等于配置 first_byte_timeout=%ss" % first_byte_timeout,
+             first_byte_timeout - 1.0 <= elapsed9 <= first_byte_timeout + 4.0,
+             f"实测 {elapsed9:.2f}s")
+        _, status = ctrl_request(control_base, "GET", "/control/status")
+        must("首字节超时计数 empty_timeouts>=1",
+             status["counters"].get("empty_timeouts", 0) >= 1,
+             f"counters={status['counters']}")
+    finally:
+        silent.close()
+
+    # ---- 场景 10：发请求前换代 → 首字节到达后绑定当时现役进程 ----
+    section("场景 10：空连期间换代，查询在首字节到达后绑定当时现役进程")
+    pending = RawConn(front_host, front_port, timeout=max(first_byte_timeout, wait_timeout) + 15)
+    try:
+        # 先接入但不发字节：此时绑定的是 pid4 代际
+        time.sleep(0.3)
+        st, swapped = ctrl_request(control_base, "POST", "/control/start",
+                                   {"reason": "e2e-swap-before-first-byte"})
+        must("空连挂起期间换代成功", st == 200 and swapped.get("ok") is True, f"status={st}")
+        pid5 = (swapped.get("active") or {}).get("pid")
+        must("换代产生新 PID（%s → %s）" % (pid4, pid5), bool(pid5) and pid5 != pid4,
+             f"pid={pid5}")
+
+        pending.send_get("/ups/status")
+        raw10, closed10, el10 = pending.read_eof(max_wait=wait_timeout + 8)
+        code10, _, body10 = parse_http(raw10)
+        try:
+            p10 = json.loads(body10.decode())
+        except Exception:  # noqa: BLE001
+            p10 = {}
+        must("首字节到达后按当时的现役进程分派，返回新 PID=%s" % pid5,
+             code10 == 200 and p10.get("pid") == pid5,
+             f"code={code10} pid={p10.get('pid')} elapsed={el10:.2f}s")
+        must("该查询没有落到发请求前的旧 PID=%s" % pid4,
+             str(pid4).encode() not in raw10,
+             f"含旧 PID: {str(pid4).encode() in raw10}")
+    finally:
+        pending.close()
+
+    # ---- 场景 11：发首字节后立即断开 → 查询等待位立即释放，新轮询仍可排队 ----
+    section("场景 11：只发首字节就断开的查询立即释放等待位，后续正常轮询不被误拒")
+    ctrl_request(control_base, "POST", "/control/stop")
+    for _ in range(max_waiting + 2):
+        s = RawConn(front_host, front_port, timeout=8)
+        try:
+            s.send(b"GET /ups/status HTTP/1.1\r\nHost: x\r\n\r\n")
+        finally:
+            time.sleep(0.05)
+            s.close()
+    deadline = time.monotonic() + 4
+    waiting11 = -1
+    while time.monotonic() < deadline:
+        _, stt = ctrl_request(control_base, "GET", "/control/status", timeout=5)
+        waiting11 = int(stt.get("waiting_connections", -1))
+        if waiting11 == 0:
+            break
+        time.sleep(0.1)
+    must("已放弃的查询没有继续占用查询等待位（waiting_connections 回到 0）",
+         waiting11 == 0, f"waiting={waiting11}")
+
+    probe11 = RawConn(front_host, front_port, timeout=wait_timeout + 10)
+    try:
+        probe11.send_get("/ups/status")
+        time.sleep(0.4)
+        _, stt = ctrl_request(control_base, "GET", "/control/status", timeout=5)
+        must("随后接入的正常轮询能占到一个等待位（未被误判 queue_full）",
+             int(stt.get("waiting_connections", -1)) >= 1,
+             f"waiting={stt.get('waiting_connections')}")
+        raw11, closed11, el11 = probe11.read_eof(max_wait=wait_timeout + 8)
+        code11, _, body11 = parse_http(raw11)
+        must("该轮询在无就绪进程时按原规则返回 503 no_ready_worker",
+             code11 == 503 and b"no_ready_worker" in body11,
+             f"code={code11} elapsed={el11:.2f}s body={body11[:80]!r}")
+    finally:
+        probe11.close()
+
+    # ---- 场景 12：排队期间分段发送的字节按原顺序缓冲并送达 ----
+    section("场景 12：排队期间分段发送的请求字节按原顺序缓冲，分派后完整送达后端")
+    ctrl_request(control_base, "POST", "/control/stop")
+    seg1 = RawConn(front_host, front_port, timeout=wait_timeout + 15)
+    seg2 = RawConn(front_host, front_port, timeout=wait_timeout + 15)
+    try:
+        # 首段各发请求行；剩余头部稍后在排队期间分段补齐。
+        seg1.send(b"GET /ups/status HTTP/1.1\r\n")
+        seg2.send(b"GET /ups/status HTTP/1.1\r\n")
+        time.sleep(0.2)
+        seg1.send(b"Host: e2e-a\r\n")
+        seg2.send(b"Host: e2e-b\r\n")
+        seg1.send(b"Connection: close\r\n\r\n")
+        seg2.send(b"Connection: close\r\n\r\n")
+        time.sleep(0.4)
+        st, started12 = ctrl_request(control_base, "POST", "/control/start",
+                                     {"reason": "e2e-buffer-order"})
+        pid12 = (started12.get("active") or {}).get("pid")
+        must("分段发送的排队请求期间 start 成功", st == 200 and bool(pid12), f"status={st}")
+
+        ok_seg = 0
+        for i, c in enumerate((seg1, seg2)):
+            raw, closed, el = c.read_eof(max_wait=wait_timeout + 8)
+            code_s, _, body_s = parse_http(raw)
+            try:
+                ps = json.loads(body_s.decode())
+            except Exception:  # noqa: BLE001
+                ps = {}
+            if code_s == 200 and ps.get("pid") == pid12 and closed:
+                ok_seg += 1
+            else:
+                must(f"分段请求 #{i} 得到完整 200 响应", False,
+                     f"code={code_s} pid={ps.get('pid')} closed={closed} elapsed={el:.2f}s")
+        must("两条分段发送的排队请求全部按原顺序送达并得到 200",
+             ok_seg == 2, f"成功 {ok_seg}/2 pid={pid12}")
+        pid4 = pid12
+    finally:
+        seg1.close()
+        seg2.close()
+
     # ---- 场景 7：事件日志 ----
-    section("场景 7：控制事件日志完整记录换代/排队/拒绝/关闭")
+    section("场景 7：控制事件日志完整记录换代/空连/排队/拒绝/关闭")
     st, ev = ctrl_request(control_base, "GET", "/control/events?limit=500")
     kinds = {e.get("kind") for e in ev.get("events", [])} if isinstance(ev, dict) else set()
     required = [
         "gateway_listening", "worker_spawned", "worker_ready", "active_swapped",
         "worker_stopping", "worker_stopped", "queue_rejected", "wait_timeout",
         "start_failed", "generation_connections_closed",
+        "empty_connection_accepted", "empty_connection_closed",
+        "first_byte_timeout", "first_byte_received", "query_abandoned",
     ]
     missing = [k for k in required if k not in kinds]
     must("事件包含全部关键类型", not missing, f"missing={missing} 共 {len(kinds)} 种事件")
@@ -468,6 +691,11 @@ def run_scenarios(control_base: str, front_host: str, front_port: int, spawned: 
          and ctr.get("wait_timeouts", 0) >= 2
          and ctr.get("connections_dispatched", 0) > 0
          and ctr.get("connections_closed_on_generation_exit", 0) >= 1,
+         f"counters={ctr}")
+    must("计数器：empty_timeouts>=1 / empty_evicted>=1 / first_byte_queries>0",
+         ctr.get("empty_timeouts", 0) >= 1
+         and ctr.get("empty_evicted", 0) >= 1
+         and ctr.get("first_byte_queries", 0) > 0,
          f"counters={ctr}")
 
     return failures
@@ -488,7 +716,9 @@ def spawn_gateway() -> Tuple[subprocess.Popen, int, int, Path]:
             "UPS_CONTROL_HOST": "127.0.0.1",
             "UPS_CONTROL_PORT": str(control_port),
             "UPS_MAX_WAITING": "3",
-            "UPS_WAIT_TIMEOUT": "2.0",
+            "UPS_WAIT_TIMEOUT": "3.0",
+            "UPS_MAX_EMPTY_CONNECTIONS": "3",
+            "UPS_FIRST_BYTE_TIMEOUT": "3.0",
             "UPS_START_TIMEOUT": "10.0",
             "UPS_HEALTH_POLL_INTERVAL": "0.2",
             "UPS_STOP_GRACE": "2.0",

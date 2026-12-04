@@ -17,7 +17,10 @@ services:
       UPS_CONTROL_PORT: "8000"
       # worker 子进程只监听容器回环，端口由网关分配空闲端口
       UPS_WORKER_HOST: "127.0.0.1"
-      # 未分派连接的有界等待队列长度 / 排队超时
+      # 未发查询首字节的空连上限 / 首字节超时（超时直接关闭，不回 HTTP 响应）
+      UPS_MAX_EMPTY_CONNECTIONS: "${UPS_MAX_EMPTY_CONNECTIONS:-16}"
+      UPS_FIRST_BYTE_TIMEOUT: "${UPS_FIRST_BYTE_TIMEOUT:-5}"
+      # 已收到首字节的查询排队上限 / 排队等待就绪进程超时（从首字节起算）
       UPS_MAX_WAITING: "${UPS_MAX_WAITING:-16}"
       UPS_WAIT_TIMEOUT: "${UPS_WAIT_TIMEOUT:-5}"
       # worker 启动就绪超时 / 旧进程优雅退出宽限（超时 SIGKILL）

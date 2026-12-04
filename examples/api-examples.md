@@ -37,9 +37,13 @@ curl -s $C/control/status | python3 -m json.tool
     "closed_connections": 0
   },
   "waiting_connections": 0,
+  "empty_connections": 0,
+  "empty": {"max_empty_connections": 16, "first_byte_timeout_s": 5.0},
   "queue": {"max_waiting": 16, "wait_timeout_s": 5.0},
-  "counters": {"starts_ok": 1, "starts_failed": 0, "queue_rejected": 0,
-               "wait_timeouts": 0, "connections_dispatched": 1,
+  "counters": {"starts_ok": 1, "starts_failed": 0, "empty_timeouts": 0,
+               "empty_evicted": 0, "first_byte_queries": 1,
+               "queue_rejected": 0, "wait_timeouts": 0,
+               "connections_dispatched": 1,
                "connections_closed_on_generation_exit": 0}
 }
 ```
@@ -98,10 +102,13 @@ wait
 for i in 1 2 3 4 5; do echo "q$i: $(grep -o '"pid":[0-9]*' /tmp/q$i.json | head -1)"; done
 ```
 
-## 5. 队列排满 → 立即拒绝（503 queue_full）
+## 5. 查询排队排满 → 立即拒绝（503 queue_full）
 
-队列上限由 `UPS_MAX_WAITING` 控制（Compose 默认 16；自测实例常用 3）。
-当未分派连接数达到上限，新连接立即收到：
+注意：只有**已收到查询首字节**的连接才占查询等待位。仅建立 TCP 连接、还没发
+数据的"空连"只计入 `empty_connections`，不算在这里（见第 11 节）。
+
+查询等待位上限由 `UPS_MAX_WAITING` 控制（Compose 默认 16；自测实例常用 3）。
+当已经收到首字节的查询数达到上限，新查询立即收到：
 
 ```http
 HTTP/1.1 503 Service Unavailable
@@ -110,14 +117,14 @@ Connection: close
 Retry-After: 1
 
 {"ok":false,"error":"queue_full",
- "message":"UPS 接入队列已满（最多 16 个未分派连接）；请稍后重试，或由客户端设置更短的超时。"}
+ "message":"UPS 查询排队已满（最多 16 条已收到查询首字节、等待就绪进程的连接）；请稍后重试，或由客户端设置更短的超时。"}
 ```
 
 客户端也可以不等网关，自行超时：`curl --max-time 2 $F/ups/status`。
 
 ## 6. 等待超时 → 503 no_ready_worker
 
-没有就绪进程且排队超过 `UPS_WAIT_TIMEOUT`（Compose 默认 5s）时：
+没有就绪进程、且自**收到首字节**起排队超过 `UPS_WAIT_TIMEOUT`（Compose 默认 5s）时：
 
 ```bash
 curl -s -w '\nHTTP %{http_code} 耗时 %{time_total}s\n' --max-time 12 $F/ups/status
@@ -125,7 +132,7 @@ curl -s -w '\nHTTP %{http_code} 耗时 %{time_total}s\n' --max-time 12 $F/ups/st
 
 ```json
 {"ok":false,"error":"no_ready_worker",
- "message":"5s 内没有就绪的 UPS 工作进程；前端端口始终在线并已接收本连接，可稍后重试。"}
+ "message":"自收到查询首字节起 5s 内没有就绪的 UPS 工作进程；前端端口始终在线并已接收本连接，可稍后重试。"}
 ```
 
 ## 7. 模拟启动失败
@@ -186,7 +193,41 @@ curl -s "$C/control/events?limit=100" | python3 -m json.tool
 关键事件类型：`gateway_listening`、`worker_spawned`、`worker_ready`、
 `active_swapped`、`worker_stopping`、`generation_connections_closed`、
 `worker_stopped`、`worker_exited`、`start_failed`、`queue_rejected`、
-`wait_timeout`、`connection_dispatched`、`connection_pump_end`。
+`wait_timeout`、`connection_dispatched`、`connection_pump_end`、
+`empty_connection_accepted`、`empty_connection_closed`、`first_byte_timeout`、
+`first_byte_received`。
+
+## 11. 空连（先连上、过一会儿才发请求）
+
+监控客户端常常先建立 TCP 连接，隔一段时间才发查询。网关对这类连接：
+
+- 只保留连接，**不占查询等待位**；`/control/status` 的 `empty_connections`
+  与 `waiting_connections` 分开显示；
+- 空连池上限 `UPS_MAX_EMPTY_CONNECTIONS`（Compose 默认 16）。满时提前关闭池内
+  最早接入、仍未发数据的一条，以接纳新连接；
+- 单条空连最多等 `UPS_FIRST_BYTE_TIMEOUT` 秒（Compose 默认 5s），超时直接关闭，
+  **不回任何 HTTP 响应**；
+- 收到首字节后才占查询等待位，排队期限从这一刻起算；分派时绑定当时的现役进程，
+  首字节与其后字节按原顺序透传。
+
+```bash
+# 3 条空连挂起（只建连接，不发字节），观察计数
+python3 - <<'EOF'
+import socket, time
+socks = [socket.create_connection(('127.0.0.1', 8080)) for _ in range(3)]
+print('3 条空连已建立，保持 10 秒')
+time.sleep(10)
+EOF
+curl -s $C/control/status | python3 -c 'import json,sys;d=json.load(sys.stdin);print("empty=",d["empty_connections"],"waiting=",d["waiting_connections"])'
+
+# 空连期间触发换代，随后才发查询：应答 PID 是首字节到达时的现役进程
+curl -s -X POST $C/control/start -H 'Content-Type: application/json' -d '{"reason":"swap-before-query"}'
+# （用之前保留的那条连接发送 GET /ups/status，返回的 PID 为新代际）
+```
+
+`/control/events` 中对应事件：`empty_connection_accepted`、
+`empty_connection_closed`（`reason=evicted_for_new_connection` 或 `client_closed`）、
+`first_byte_timeout`、`first_byte_received`。
 
 ## 一键演示与全自动自测
 
@@ -194,7 +235,7 @@ curl -s "$C/control/events?limit=100" | python3 -m json.tool
 # 交互式 curl 走查（对 docker compose 起的栈）
 bash scripts/demo.sh
 
-# 对已运行的 Compose 栈跑 41 项原始 TCP + HTTP 全链路断言
+# 对已运行的 Compose 栈跑 63 项原始 TCP + HTTP 全链路断言
 python3 scripts/e2e_check.py --mode target \
   --control-url http://localhost:8000 \
   --front-host 127.0.0.1 --front-port 8080

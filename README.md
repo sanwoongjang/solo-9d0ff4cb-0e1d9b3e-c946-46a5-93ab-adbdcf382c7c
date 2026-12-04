@@ -7,12 +7,17 @@ UPS 查询由网关拉起的**本地 HTTP 子进程**（代际 generation）应�
 
 换代期间的连接语义（全部由自动化自测断言）：
 
-- 没有就绪进程时，**原端口继续接受新连接**；未分派连接进入**有界队列**等待新进程；
-- 队列排满立即返回 `503 queue_full`，或由客户端自行超时；排队超时返回 `503 no_ready_worker`；
-- 每条已分派连接在分派瞬间**钉死**到某一代后端，裸字节双向中继，不做 HTTP 重写/重试；
+- 监控客户端先连上固定端口，之后才发查询请求。**收到查询首字节之前**连接只是
+  被"保留"在空连池里，**不占查询等待位**；空连上限 `UPS_MAX_EMPTY_CONNECTIONS`，
+  满时提前关闭池内最早接入、仍未发数据的一条连接以接纳新连接；单条空连最多等
+  `UPS_FIRST_BYTE_TIMEOUT` 秒，超时直接关闭（不发 HTTP 响应）；
+- **收到首字节才占查询等待位**，排队期限从首字节到达起算。排满立即返回
+  `503 queue_full`；在 `UPS_WAIT_TIMEOUT` 内没有就绪进程则返回 `503 no_ready_worker`；
+- 分派时绑定**那一刻的现役进程**，首字节与此后所有字节按客户端原始顺序原样透传；
+  每条已分派连接与某一代后端 1:1 钉死，不做 HTTP 重写/重试；
 - 旧进程退出 / 被替换时，关闭它已接手的全部前端连接；**发到一半的响应就地截断，
   绝不会交给新进程续写**；
-- 启动失败不影响已有 active 代际；无 active 时端口与排队机制照常工作，可再次 start 恢复。
+- 启动失败不影响已有 active 代际；无 active 时端口与两条队列照常工作，可再次 start 恢复。
 
 ## 架构
 
@@ -26,7 +31,8 @@ UPS 查询由网关拉起的**本地 HTTP 子进程**（代际 generation）应�
         │  FrontRelay (relay.py)          FastAPI 控制面 :8000    │
         │  asyncio.start_server           /control/start|stop…   │
         │  固定绑定 0.0.0.0:8080          Supervisor（同循环）   │
-        │  排队/503/钉定代际/双向泵  ──────►  代际状态机/事件日志 │
+        │  空连池 → 首字节 → 查询排队 →  ──────►  代际状态机/事件日志 │
+        │  钉定代际/双向泵                                        │
         └──────────────┬───────────────────────┬───────────────┘
                        │ 127.0.0.1:<随机端口>    │ subprocess（独立进程组）
                        ▼                        ▼
@@ -37,8 +43,10 @@ UPS 查询由网关拉起的**本地 HTTP 子进程**（代际 generation）应�
                                         UPS_FAIL_START=1 → 启动即失败(rc=3)
 ```
 
-- 前端中继是**协议无关的裸 TCP 字节中继**，所以"半截响应不跨进程续写"是结构上的
-  保证：一条前端连接只连一次某代际后端，任一端结束即整条拆除。
+- 前端中继是**协议无关的裸 TCP 字节中继**，所以"首字节先到、再按当时现役进程分派、
+  半截响应不跨进程续写"是结构上的保证：收到首字节才占等待位，分派后只连一次该代际
+  后端，任一端结束即整条拆除。中继只读"首字节所在的那一块"用于判定空连阶段结束，
+  不做 HTTP 解析；这一块随后原样先写给后端，保证字节顺序不变。
 - 控制面与中继同进程同循环，共享 `Supervisor` 状态；start/stop 用锁串行化，
   数据面（中继）不持有该锁，换代不阻塞接入。
 
@@ -55,7 +63,7 @@ ups_gateway/
   main.py         入口：启动中继 + 控制面 + 自动拉起第一代 worker；信号优雅关停
 scripts/
   demo.sh         对 Compose 栈的交互式 curl 走查
-  e2e_check.py    41 项端到端断言（--mode spawn 自拉起 / --mode target 打已运行栈）
+  e2e_check.py    63 项端到端断言（--mode spawn 自拉起 / --mode target 打已运行栈）
 examples/api-examples.md   可复制的 curl API 样例与预期输出
 Dockerfile / docker-compose.yml / requirements.txt
 REPORT.md         收尾报告：做成了什么、实测结果、剩余事项
@@ -105,8 +113,10 @@ python3 scripts/e2e_check.py --mode spawn
 | `UPS_FRONT_HOST` / `UPS_FRONT_PORT` | `0.0.0.0` / `8080` | 同 | UPS 查询前端固定监听地址/端口，换代不变 |
 | `UPS_CONTROL_HOST` / `UPS_CONTROL_PORT` | `0.0.0.0` / `8000` | 同 | FastAPI 控制面 |
 | `UPS_WORKER_HOST` | `127.0.0.1` | 同 | worker 子进程回环监听地址 |
-| `UPS_MAX_WAITING` | `64` | `16` | 未分派连接的有界等待队列上限 |
-| `UPS_WAIT_TIMEOUT` | `10` | `5` | 排队等待就绪代际的最长秒数，超时 503 |
+| `UPS_MAX_EMPTY_CONNECTIONS` | `64` | `16` | 尚未发送查询首字节的空连上限；满时提前关闭最早的空连 |
+| `UPS_FIRST_BYTE_TIMEOUT` | `10` | `5` | 空连等待首字节的最长秒数，超时直接关闭（无 HTTP 响应） |
+| `UPS_MAX_WAITING` | `64` | `16` | 已收到首字节的查询排队上限，排满立即 503 queue_full |
+| `UPS_WAIT_TIMEOUT` | `10` | `5` | 查询排队等待就绪进程的最长秒数（从首字节起算），超时 503 |
 | `UPS_START_TIMEOUT` | `15` | `15` | 新 worker 等待 `/healthz` 就绪的最长秒数 |
 | `UPS_HEALTH_POLL_INTERVAL` | `0.25` | `0.25` | 就绪探测间隔 |
 | `UPS_STOP_GRACE` | `4` | `3` | 旧进程 SIGTERM 后宽限秒数，超时 SIGKILL 进程组 |
@@ -117,7 +127,7 @@ python3 scripts/e2e_check.py --mode spawn
 | 方法与路径 | 作用 |
 |---|---|
 | `GET /healthz` | 控制面存活探针 |
-| `GET /control/status` | 前端端口、active 代际、队列长度、计数器、全部代际状态 |
+| `GET /control/status` | 前端端口、active 代际、空连数、查询排队数、计数器、全部代际状态 |
 | `GET /control/events?limit=N` | 关键动作事件流（换代/排队/拒绝/超时/关连接/失败） |
 | `POST /control/start` | 拉起新一代并原子切换、退役旧代际；body `{"simulate_failure": false}` |
 | `POST /control/simulate-start-failure` | 显式模拟启动失败（等价 `simulate_failure:true`） |
@@ -135,7 +145,7 @@ UPS 查询面（经固定端口，由中继透传到当前代际 worker）：
 更多可复制样例见 [`examples/api-examples.md`](examples/api-examples.md)；
 实测过程与结果见 [`REPORT.md`](REPORT.md)。
 
-## 自测覆盖（scripts/e2e_check.py，41 项断言）
+## 自测覆盖（scripts/e2e_check.py，63 项断言）
 
 1. autostart 后固定端口返回样例状态且 PID 与 active 一致；
 2. `/control/start` 换代：同一端口、PID 变化、旧代际 `stopped`；
@@ -145,7 +155,14 @@ UPS 查询面（经固定端口，由中继透传到当前代际 worker）：
 5. 排队超时精确返回 `503 no_ready_worker`，耗时与配置一致；
 6. 模拟启动失败返回 500 且带回子进程日志；失败后 active 为 null 时空档查询得 503；
    正常 start 恢复；已有 active 时失败演练不中断现服务；
-7. 事件类型完整、计数器符合预期。
+7. 空连（未发首字节）单独计入 `empty_connections` 且不占查询等待位；
+   空连池满时最早空连被提前关闭（EOF、无 HTTP 字节），新来的正常轮询仍能接入并占到等待位，
+   新进程就绪后得到 200；
+8. 空连超过 `UPS_FIRST_BYTE_TIMEOUT` 被直接关闭（无任何 HTTP 字节），耗时与配置一致；
+9. 空连挂起期间换代：首字节到达后按当时的现役进程分派，返回新 PID、不落到发请求前的旧 PID；
+10. 发首字节后立即断开的查询立即释放等待位，后续正常轮询不被误判 `queue_full`；
+11. 排队期间分段发送的请求字节按原顺序缓冲，分派后完整送达后端；
+12. 事件类型完整、计数器符合预期。
 
 ## 设计说明：为什么半截响应不可能被新进程续写
 

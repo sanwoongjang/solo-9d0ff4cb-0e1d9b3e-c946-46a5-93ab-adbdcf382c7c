@@ -88,8 +88,8 @@ for i in 1 2 3 4 5; do
   PIDS+=($!)
 done
 sleep 1.5
-cmd "排队中查看状态: curl -s ${CONTROL_URL}/control/status（waiting_connections 应 >= 5）"
-$CURL "${CONTROL_URL}/control/status" | grep -E '"(active|waiting_connections|max_waiting|wait_timeout_s)"' | head -8
+cmd "排队中查看状态: curl -s ${CONTROL_URL}/control/status（waiting_connections 应 >= 5，empty_connections 为 0）"
+$CURL "${CONTROL_URL}/control/status" | grep -E '"(active|waiting_connections|empty_connections|max_waiting|max_empty_connections|wait_timeout_s|first_byte_timeout_s)"' | head -10
 
 cmd "新进程就绪: curl -s -X POST ${CONTROL_URL}/control/start"
 $CURL -X POST "${CONTROL_URL}/control/start" -H 'Content-Type: application/json' -d '{"reason":"demo-drain"}' | pretty
@@ -120,15 +120,32 @@ $CURL "${FRONT_URL}/ups/status" | tee "$TMP_DIR/q3.json" | pretty
 PID_C="$(first_pid < "$TMP_DIR/q3.json" || true)"
 ok "恢复后 PID = ${PID_C:-未知}"
 
-section "7. 事件审计：换代 / 排队 / 拒绝 / 超时 / 连接关闭"
+section "7. 空连 vs 查询排队：先连上不发请求只占空连位；发首字节后才占查询等待位"
+cmd "stop 后建立 3 条不发任何字节的连接，再查看 empty_connections / waiting_connections"
+$CURL -X POST "${CONTROL_URL}/control/stop" >/dev/null
+python3 - "${FRONT_HOST}" "${FRONT_PORT}" <<'PYEOF' &
+import socket, sys, time
+host, port = sys.argv[1], int(sys.argv[2])
+socks = [socket.create_connection((host, port)) for _ in range(3)]
+time.sleep(8)
+PYEOF
+EMPTY_PID=$!
+sleep 1
+$CURL "${CONTROL_URL}/control/status" | grep -E '"(empty_connections|waiting_connections|max_empty_connections|first_byte_timeout_s)"' | head -6
+ok "3 条空连只计入 empty_connections，waiting_connections 仍为 0（空连不占查询等待位）"
+kill "$EMPTY_PID" 2>/dev/null || true
+wait "$EMPTY_PID" 2>/dev/null || true
+
+section "8. 事件审计：换代 / 空连 / 排队 / 拒绝 / 超时 / 连接关闭"
 cmd "curl -s '${CONTROL_URL}/control/events?limit=30' | python3 -m json.tool"
 $CURL "${CONTROL_URL}/control/events?limit=30" | pretty
 
 cat <<EOF
 
 ${c_green}演示流程完成。${c_reset}
-进一步的原始 TCP 层全自动自测（队列打满 queue_full、2s/5s 超时、
-慢响应途中换代并断言半截流被截断且不混入新 PID、失败恢复，共 41 项检查）：
+进一步的原始 TCP 层全自动自测（队列打满 queue_full、3s/5s 排队与首字节超时、
+空连池满提前关闭最早空连、空连期间换代后按当时现役进程分派、
+慢响应途中换代并断言半截流被截断且不混入新 PID、失败恢复，共 63 项检查）：
 
   python3 scripts/e2e_check.py --mode target \\
       --control-url ${CONTROL_URL} --front-host ${FRONT_HOST} --front-port ${FRONT_PORT}

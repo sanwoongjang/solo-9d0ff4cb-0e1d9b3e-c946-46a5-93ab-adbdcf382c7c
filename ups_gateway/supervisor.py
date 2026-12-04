@@ -20,18 +20,19 @@ import time
 import uuid
 from collections import deque
 from dataclasses import dataclass, field
-from typing import Any, Deque, Dict, List, Optional, Set
+from typing import Any, Callable, Deque, Dict, List, Optional, Set
 
 from .config import Settings
 from .events import EventLog
 
 
 class QueueFull(Exception):
-    """未分派连接队列已满。"""
+    """查询排队已满（首字节后的查询等待位）。"""
 
-    def __init__(self, limit: int) -> None:
-        super().__init__(f"waiting queue full (limit={limit})")
+    def __init__(self, limit: int, *, scope: str = "waiting") -> None:
+        super().__init__(f"waiting queue full (limit={limit}, scope={scope})")
         self.limit = limit
+        self.scope = scope
 
 
 class WaitTimeout(Exception):
@@ -147,11 +148,16 @@ class Supervisor:
             "starts_ok": 0,
             "starts_failed": 0,
             "stops": 0,
+            "empty_timeouts": 0,
+            "empty_evicted": 0,
+            "first_byte_queries": 0,
             "queue_rejected": 0,
             "wait_timeouts": 0,
             "connections_dispatched": 0,
             "connections_closed_on_generation_exit": 0,
         }
+        # relay 会在启动时注入空连池的实时计数回调，用于 /control/status
+        self.empty_connections_provider: Optional[Callable[[], int]] = None
 
     # ---------- 队列（数据面调用，均在同一事件循环线程内同步完成计数） ----------
 
@@ -202,6 +208,23 @@ class Supervisor:
     def record_wait_timeout(self) -> None:
         self.counters["wait_timeouts"] += 1
 
+    def record_empty_timeout(self) -> None:
+        self.counters["empty_timeouts"] += 1
+
+    def record_empty_evicted(self) -> None:
+        self.counters["empty_evicted"] += 1
+
+    def record_first_byte_query(self) -> None:
+        self.counters["first_byte_queries"] += 1
+
+    def empty_connection_count(self) -> int:
+        if self.empty_connections_provider is None:
+            return 0
+        try:
+            return int(self.empty_connections_provider())
+        except Exception:  # noqa: BLE001
+            return 0
+
     def note_dispatched(self, gen: Generation) -> None:
         gen.dispatched += 1
         self.counters["connections_dispatched"] += 1
@@ -213,6 +236,11 @@ class Supervisor:
             "control": {"host": self.s.control_host, "port": self.s.control_port},
             "active": self._active.public() if self._active is not None else None,
             "waiting_connections": self._waiting,
+            "empty_connections": self.empty_connection_count(),
+            "empty": {
+                "max_empty_connections": self.s.max_empty_connections,
+                "first_byte_timeout_s": self.s.first_byte_timeout,
+            },
             "queue": {
                 "max_waiting": self.s.max_waiting,
                 "wait_timeout_s": self.s.wait_timeout,
