@@ -1,0 +1,28 @@
+services:
+  ups-port-keeper:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: ups-port-keeper:1.0.0
+    container_name: ups-port-keeper
+    ports:
+      # 宿主机侧端口可用环境变量覆盖；容器内前端端口固定 8080。
+      # 更换 UPS worker 子进程时，这个 TCP 端口由网关进程一直持有，绝不重绑。
+      - "${UPS_FRONT_HOST_PORT:-8080}:8080"
+      - "${UPS_CONTROL_HOST_PORT:-8000}:8000"
+    environment:
+      UPS_FRONT_HOST: "0.0.0.0"
+      UPS_FRONT_PORT: "8080"
+      UPS_CONTROL_HOST: "0.0.0.0"
+      UPS_CONTROL_PORT: "8000"
+      # worker 子进程只监听容器回环，端口由网关分配空闲端口
+      UPS_WORKER_HOST: "127.0.0.1"
+      # 未分派连接的有界等待队列长度 / 排队超时
+      UPS_MAX_WAITING: "${UPS_MAX_WAITING:-16}"
+      UPS_WAIT_TIMEOUT: "${UPS_WAIT_TIMEOUT:-5}"
+      # worker 启动就绪超时 / 旧进程优雅退出宽限（超时 SIGKILL）
+      UPS_START_TIMEOUT: "${UPS_START_TIMEOUT:-15}"
+      UPS_HEALTH_POLL_INTERVAL: "0.25"
+      UPS_STOP_GRACE: "${UPS_STOP_GRACE:-3}"
+      UPS_AUTOSTART: "1"
+    restart: unless-stopped

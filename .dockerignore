@@ -1,0 +1,14 @@
+.git
+.gitignore
+__pycache__/
+**/__pycache__/
+*.py[cod]
+*.pyc
+.venv/
+venv/
+*.log
+/tmp/
+scripts/
+examples/
+README.md
+REPORT.md
